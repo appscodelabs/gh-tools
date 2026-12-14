@@ -17,6 +17,7 @@ limitations under the License.
 package cmds
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
@@ -115,6 +116,24 @@ func (t *rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 		kind := classifyResponse(resp)
 		if kind == kindNone {
+			if canRetryBody && isIdempotent(req.Method) && resp.Body != nil && resp.Body != http.NoBody {
+				// Read the body here so that a mid-stream failure (e.g. HTTP/2 stream
+				// CANCEL) can be retried; the caller would otherwise see it as a fatal error.
+				data, rerr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if rerr != nil {
+					if req.Context().Err() != nil || attempt >= maxRateLimitRetryAttempts {
+						return nil, rerr
+					}
+					delay := serverErrorBackoff(attempt)
+					log.Printf("GitHub API response read error (%v); waiting %s before retry", rerr, delay.Round(time.Second))
+					if werr := sleepCtx(req.Context(), delay); werr != nil {
+						return nil, werr
+					}
+					continue
+				}
+				resp.Body = io.NopCloser(bytes.NewReader(data))
+			}
 			return resp, nil
 		}
 		if attempt >= maxRateLimitRetryAttempts {

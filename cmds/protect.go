@@ -163,11 +163,7 @@ func runProtect() {
 
 				// for appscode org, add repos by hand to team
 				if repo.GetOwner().GetLogin() != "appscode" {
-					has, err := teamHasRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName())
-					if err != nil {
-						log.Fatalln(err)
-					}
-					if !has {
+					if !teamHasRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName()) {
 						err = TeamMaintainsRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName())
 						if err != nil {
 							log.Fatalln(err)
@@ -587,7 +583,7 @@ func rulesetMatches(cur, want *github.RepositoryRuleset) bool {
 var teamRepoCache = map[string]sets.String{}
 
 // teamHasRepo lists a team's repos once (100 per call) instead of a PUT per repo.
-func teamHasRepo(ctx context.Context, client *github.Client, org, team, repo string) (bool, error) {
+func teamHasRepo(ctx context.Context, client *github.Client, org, team, repo string) bool {
 	key := org + "/" + team
 	set, ok := teamRepoCache[key]
 	if !ok {
@@ -596,7 +592,11 @@ func teamHasRepo(ctx context.Context, client *github.Client, org, team, repo str
 		for {
 			repos, resp, err := client.Teams.ListTeamReposBySlug(ctx, org, team, opt)
 			if err != nil {
-				return false, err
+				// Not fatal: cache an empty set so the caller falls back to an
+				// idempotent PUT per repo, rather than retrying the slow listing.
+				log.Printf("unable to list repos of team %s/%s: %v", org, team, err)
+				set = sets.NewString()
+				break
 			}
 			for _, r := range repos {
 				set.Insert(r.GetName())
@@ -608,7 +608,7 @@ func teamHasRepo(ctx context.Context, client *github.Client, org, team, repo str
 		}
 		teamRepoCache[key] = set
 	}
-	return set.Has(repo), nil
+	return set.Has(repo)
 }
 
 func TeamMaintainsRepo(ctx context.Context, client *github.Client, org, team, repo string) error {
