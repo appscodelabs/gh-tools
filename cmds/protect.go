@@ -53,7 +53,7 @@ var (
 func NewCmdProtect() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "protect",
-		Short:             "Protect master/main, release-*, kubernetes-*, and ac-* branches across accessible repos",
+		Short:             "Protect master, release-*, kubernetes-*, and ac-* branches using rulesets across accessible repos",
 		DisableAutoGenTag: true,
 		PersistentPreRun: func(c *cobra.Command, args []string) {
 			flags.PrintFlags(c.Flags())
@@ -313,6 +313,8 @@ func ListBranches(ctx context.Context, client *github.Client, repo *github.Repos
 const (
 	masterRulesetName  = "master"
 	releaseRulesetName = "release-*"
+	k8sRulesetName     = "kubernetes-*"
+	acRulesetName      = "ac-*"
 
 	// repositoryRoleAdminID is the id of the built-in "admin" repository role.
 	repositoryRoleAdminID int64 = 5
@@ -323,8 +325,8 @@ var requiredStatusChecks = map[string][]string{
 	"kubeguard/guard":             {"DCO", "Build"},
 }
 
-// ProtectRepo ensures one ruleset for master and one for release-* branches,
-// then removes the legacy branch protection rules for those branches.
+// ProtectRepo ensures one ruleset each for master, release-*, kubernetes-* and
+// ac-* branches, then removes the legacy branch protection rules for those branches.
 func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
 
@@ -344,6 +346,8 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 	}{
 		{masterRulesetName, "refs/heads/master", enforceAdminsOnMaster(owner, name)},
 		{releaseRulesetName, "refs/heads/release-*", false},
+		{k8sRulesetName, "refs/heads/kubernetes-*", false},
+		{acRulesetName, "refs/heads/ac-*", false},
 	} {
 		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.ref, rs.enforceAdmin)); err != nil {
 			return err
@@ -455,7 +459,7 @@ func upsertRuleset(ctx context.Context, client *github.Client, owner, repo strin
 }
 
 // deleteLegacyBranchProtections removes classic branch protection rules on
-// master and release-* branches (they are replaced by rulesets).
+// master, release-*, kubernetes-* and ac-* branches (replaced by rulesets).
 func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
 	// Only list protected branches: usually empty, so a single call.
@@ -465,7 +469,10 @@ func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, r
 	}
 	for _, branch := range branches {
 		b := branch.GetName()
-		if b != "master" && !strings.HasPrefix(b, "release-") {
+		if b != "master" &&
+			!strings.HasPrefix(b, "release-") &&
+			!strings.HasPrefix(b, "kubernetes-") &&
+			!strings.HasPrefix(b, "ac-") {
 			continue
 		}
 		fmt.Printf("[DELETE] %s/%s branch protection %q\n", owner, name, b)
