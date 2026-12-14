@@ -94,8 +94,13 @@ func runProtect() {
 	//	os.Exit(1)
 	//}
 
+	// orgs handled by this shard; repos are filtered by owner so that shards
+	// don't repeat each other's work.
+	myOrgs := sets.NewString()
+	sharded := shardIndex >= 0 && shards >= 1
+
 	{
-		opt := &github.ListOptions{PerPage: 50}
+		opt := &github.ListOptions{PerPage: 100}
 		orgs, err := ListOrgs(ctx, client, opt)
 		if err != nil {
 			log.Fatal(err)
@@ -106,12 +111,9 @@ func runProtect() {
 
 		for _, org := range orgs {
 			fmt.Println(">>> " + org.GetLogin())
-			// list orgs api does not return plan info
-			r, _, err := client.Organizations.Get(ctx, org.GetLogin())
-			if err != nil {
-				log.Fatal(err)
-			}
-			cacheOrgFreePlan(r.GetLogin(), r.GetPlan().GetName() == "free")
+			myOrgs.Insert(org.GetLogin())
+			// the org plan is fetched lazily (and cached) only for orgs with private repos
+			r := org
 
 			if r.GetLogin() == "appscode" {
 				_, err = CreateTeamIfMissing(ctx, client, r.GetLogin(), teamBEReviewers)
@@ -134,7 +136,7 @@ func runProtect() {
 	{
 		opt := &github.RepositoryListByAuthenticatedUserOptions{
 			Affiliation: "owner,organization_member",
-			ListOptions: github.ListOptions{PerPage: 50},
+			ListOptions: github.ListOptions{PerPage: 100},
 		}
 		repos, err := ListRepos(ctx, client, opt, fork)
 		if err != nil {
@@ -145,6 +147,9 @@ func runProtect() {
 		for _, repo := range repos {
 			if repo.GetOwner().GetType() == OwnerTypeUser {
 				continue // don't protect personal repos
+			}
+			if sharded && !myOrgs.Has(repo.GetOwner().GetLogin()) {
+				continue // handled by another shard
 			}
 			if repo.GetPermissions().GetAdmin() {
 				supported, reason, err := repoSupportsProtection(ctx, client, repo)
