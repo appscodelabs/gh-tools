@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"sort"
@@ -106,7 +107,9 @@ func runProtect() {
 			log.Fatal(err)
 		}
 
+		// shard first (deterministic partition), then randomize the processing order
 		orgs = ShardOrgs(orgs, shardIndex, shards)
+		rand.Shuffle(len(orgs), func(i, j int) { orgs[i], orgs[j] = orgs[j], orgs[i] })
 		log.Printf("Found %d orgs", len(orgs))
 
 		for _, org := range orgs {
@@ -142,6 +145,9 @@ func runProtect() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		// Process repos in random order, so that when the run is cut short by rate
+		// limits, different repos get handled first each time.
+		rand.Shuffle(len(repos), func(i, j int) { repos[i], repos[j] = repos[j], repos[i] })
 		skipRepos := sets.NewString(skipList...)
 		log.Printf("Found %d repositories", len(repos))
 		for _, repo := range repos {
