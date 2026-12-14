@@ -312,7 +312,7 @@ func ListBranches(ctx context.Context, client *github.Client, repo *github.Repos
 
 const (
 	masterRulesetName  = "master"
-	releaseRulesetName = "release-branches" // release-*, kubernetes-*, ac-*
+	releaseRulesetName = "protected-branches" // release-*, kubernetes-*, ac-*
 
 	// repositoryRoleAdminID is the id of the built-in "admin" repository role.
 	repositoryRoleAdminID int64 = 5
