@@ -19,7 +19,7 @@ package cmds
 import (
 	"context"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 )
 
 func cacheOrgFreePlan(org string, isFree bool) {

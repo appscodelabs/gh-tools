@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/spf13/cobra"
 	"gomodules.xyz/flags"
 	"gomodules.xyz/pointer"
@@ -148,8 +148,8 @@ func AddLabelToRepo(ctx context.Context, client *github.Client, repo *github.Rep
 	*/
 	if label, ok := LabelExists(labels, "automerge"); ok {
 		if label.GetColor() != "fef2c0" {
-			_, _, err := client.Issues.EditLabel(ctx, repo.Owner.GetLogin(), repo.GetName(), "automerge", &github.Label{
-				Name:        pointer.StringP("automerge"),
+			_, _, err := client.Issues.UpdateLabel(ctx, repo.Owner.GetLogin(), repo.GetName(), "automerge", github.UpdateIssueLabelRequest{
+				NewName:     pointer.StringP("automerge"),
 				Color:       pointer.StringP("fef2c0"),
 				Description: pointer.StringP("Kodiak will auto merge this PR"),
 			})
@@ -158,8 +158,8 @@ func AddLabelToRepo(ctx context.Context, client *github.Client, repo *github.Rep
 			}
 		}
 	} else {
-		_, _, err := client.Issues.CreateLabel(ctx, repo.Owner.GetLogin(), repo.GetName(), &github.Label{
-			Name:        pointer.StringP("automerge"),
+		_, _, err := client.Issues.CreateLabel(ctx, repo.Owner.GetLogin(), repo.GetName(), github.CreateIssueLabelRequest{
+			Name:        "automerge",
 			Color:       pointer.StringP("fef2c0"),
 			Description: pointer.StringP("Kodiak will auto merge PRs that have this label"),
 		})

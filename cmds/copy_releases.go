@@ -27,7 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/spf13/cobra"
 	"gomodules.xyz/flags"
 )
@@ -92,14 +92,13 @@ func copyRelease(src, dest string) {
 		// get release and add any missing content
 		if existingRelease, ok := destReleaseMap[srcRelease.GetTagName()]; !ok {
 			// create destRelease
-			destRelease = &github.RepositoryRelease{
-				TagName:    srcRelease.TagName,
+			destRelease, _, err = client.Repositories.CreateRelease(ctx, destOwner, destRepo, github.CreateReleaseRequest{
+				TagName:    srcRelease.GetTagName(),
 				Name:       srcRelease.Name,
 				Body:       srcRelease.Body,
-				Draft:      srcRelease.Draft,
-				Prerelease: srcRelease.Prerelease,
-			}
-			destRelease, _, err = client.Repositories.CreateRelease(ctx, destOwner, destRepo, destRelease)
+				Draft:      &srcRelease.Draft,
+				Prerelease: &srcRelease.Prerelease,
+			})
 			if err != nil {
 				log.Fatal(err)
 			}
@@ -148,7 +147,7 @@ func copyRelease(src, dest string) {
 				ctx,
 				destOwner,
 				destRepo,
-				*destRelease.ID,
+				destRelease.GetID(),
 				&github.UploadOptions{
 					Name: asset.GetName(),
 				},

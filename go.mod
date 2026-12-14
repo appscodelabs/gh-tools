@@ -1,10 +1,10 @@
 module github.com/appscodelabs/gh-tools
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/apex/log v1.9.0
-	github.com/google/go-github/v84 v84.0.0
+	github.com/google/go-github/v93 v93.0.0
 	github.com/spf13/cobra v1.8.0
 	github.com/stretchr/testify v1.9.0
 	golang.org/x/oauth2 v0.27.0
