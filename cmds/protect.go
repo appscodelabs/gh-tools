@@ -312,9 +312,7 @@ func ListBranches(ctx context.Context, client *github.Client, repo *github.Repos
 
 const (
 	masterRulesetName  = "master"
-	releaseRulesetName = "release-*"
-	k8sRulesetName     = "kubernetes-*"
-	acRulesetName      = "ac-*"
+	releaseRulesetName = "release-branches" // release-*, kubernetes-*, ac-*
 
 	// repositoryRoleAdminID is the id of the built-in "admin" repository role.
 	repositoryRoleAdminID int64 = 5
@@ -325,8 +323,8 @@ var requiredStatusChecks = map[string][]string{
 	"kubeguard/guard":             {"DCO", "Build"},
 }
 
-// ProtectRepo ensures one ruleset each for master, release-*, kubernetes-* and
-// ac-* branches, then removes the legacy branch protection rules for those branches.
+// ProtectRepo ensures one ruleset for master and one for release-*, kubernetes-*
+// and ac-* branches, then removes the legacy branch protection rules for those branches.
 func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
 
@@ -341,15 +339,13 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 
 	for _, rs := range []struct {
 		name         string
-		ref          string
+		refs         []string
 		enforceAdmin bool
 	}{
-		{masterRulesetName, "refs/heads/master", enforceAdminsOnMaster(owner, name)},
-		{releaseRulesetName, "refs/heads/release-*", false},
-		{k8sRulesetName, "refs/heads/kubernetes-*", false},
-		{acRulesetName, "refs/heads/ac-*", false},
+		{masterRulesetName, []string{"refs/heads/master"}, enforceAdminsOnMaster(owner, name)},
+		{releaseRulesetName, []string{"refs/heads/release-*", "refs/heads/kubernetes-*", "refs/heads/ac-*"}, false},
 	} {
-		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.ref, rs.enforceAdmin)); err != nil {
+		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin)); err != nil {
 			return err
 		}
 	}
@@ -393,7 +389,7 @@ func requiredChecksFor(owner, repo string) []string {
 	return checks
 }
 
-func buildRuleset(owner, repo, name, ref string, enforceAdmin bool) github.RepositoryRuleset {
+func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool) github.RepositoryRuleset {
 	checks := make([]*github.RuleStatusCheck, 0)
 	for _, c := range requiredChecksFor(owner, repo) {
 		checks = append(checks, &github.RuleStatusCheck{Context: c})
@@ -405,7 +401,7 @@ func buildRuleset(owner, repo, name, ref string, enforceAdmin bool) github.Repos
 		Enforcement: github.RulesetEnforcementActive,
 		Conditions: &github.RepositoryRulesetConditions{
 			RefName: &github.RepositoryRulesetRefConditionParameters{
-				Include: []string{ref},
+				Include: refs,
 				Exclude: []string{},
 			},
 		},
