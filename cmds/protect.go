@@ -378,7 +378,8 @@ func requiredChecksFor(owner, repo string) []string {
 		(owner == "stashed" && repo == "catalog") ||
 		repo == "ui-wizards" ||
 		owner == "voyagermesh" {
-		checks = append(checks,
+		checks = append(
+			checks,
 			"Kubernetes (v1.29.14)",
 			"Kubernetes (v1.31.14)",
 			"Kubernetes (v1.33.7)",
