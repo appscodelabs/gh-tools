@@ -18,6 +18,7 @@ package cmds
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -52,7 +53,7 @@ var (
 func NewCmdProtect() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "protect",
-		Short:             "Protect master/main, release-*, kubernetes-*, and ac-* branches across accessible repos",
+		Short:             "Protect master, release-*, kubernetes-*, and ac-* branches using rulesets across accessible repos",
 		DisableAutoGenTag: true,
 		PersistentPreRun: func(c *cobra.Command, args []string) {
 			flags.PrintFlags(c.Flags())
@@ -157,9 +158,15 @@ func runProtect() {
 
 				// for appscode org, add repos by hand to team
 				if repo.GetOwner().GetLogin() != "appscode" {
-					err = TeamMaintainsRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName())
+					has, err := teamHasRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName())
 					if err != nil {
 						log.Fatalln(err)
+					}
+					if !has {
+						err = TeamMaintainsRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName())
+						if err != nil {
+							log.Fatalln(err)
+						}
 					}
 				}
 				if skipRepos.Has(repo.GetFullName()) {
@@ -303,135 +310,271 @@ func ListBranches(ctx context.Context, client *github.Client, repo *github.Repos
 	return result, nil
 }
 
+const (
+	masterRulesetName  = "master"
+	releaseRulesetName = "release-branches" // release-*, kubernetes-*, ac-*
+
+	// repositoryRoleAdminID is the id of the built-in "admin" repository role.
+	repositoryRoleAdminID int64 = 5
+)
+
+var requiredStatusChecks = map[string][]string{
+	"kubeform/gen-repo-refresher": {"DCO", "license/cla"},
+	"kubeguard/guard":             {"DCO", "Build"},
+}
+
+// ProtectRepo ensures one ruleset for master and one for release-*, kubernetes-*
+// and ac-* branches, then removes the legacy branch protection rules for those branches.
 func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Repository) error {
-	branches, err := ListBranches(ctx, client, repo)
+	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
+
+	existing, err := listRepoRulesets(ctx, client, owner, name)
+	if err != nil {
+		return err
+	}
+	byName := make(map[string]*github.RepositoryRuleset, len(existing))
+	for _, rs := range existing {
+		byName[rs.Name] = rs
+	}
+
+	for _, rs := range []struct {
+		name         string
+		refs         []string
+		enforceAdmin bool
+	}{
+		{masterRulesetName, []string{"refs/heads/master"}, enforceAdminsOnMaster(owner, name)},
+		{releaseRulesetName, []string{"refs/heads/release-*", "refs/heads/kubernetes-*", "refs/heads/ac-*"}, false},
+	} {
+		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin)); err != nil {
+			return err
+		}
+	}
+
+	return deleteLegacyBranchProtections(ctx, client, repo)
+}
+
+func enforceAdminsOnMaster(owner, repo string) bool {
+	return !slices.Contains([]string{"docs", "website", "govanityurls"}, repo) &&
+		!slices.Contains([]string{
+			"appscode/blog",
+			"appscode/hugo-product-theme",
+			"appscode/static-assets",
+			"appscodelabs/gh-tools",
+			"opnpulse/alerts",
+			"opnpulse/grafana-dashboards",
+		}, fmt.Sprintf("%s/%s", owner, repo))
+}
+
+func requiredChecksFor(owner, repo string) []string {
+	if predefined, ok := requiredStatusChecks[fmt.Sprintf("%s/%s", owner, repo)]; ok {
+		return predefined
+	}
+	if strings.EqualFold(repo, "CHANGELOG") {
+		return []string{"DCO"}
+	}
+
+	checks := []string{"Build", "DCO"}
+	if repo == "installer" ||
+		(owner == "stashed" && repo == "catalog") ||
+		repo == "ui-wizards" ||
+		owner == "voyagermesh" {
+		checks = append(
+			checks,
+			"Kubernetes (v1.29.14)",
+			"Kubernetes (v1.31.14)",
+			"Kubernetes (v1.33.7)",
+			"Kubernetes (v1.35.0)",
+		)
+	}
+	return checks
+}
+
+func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool) github.RepositoryRuleset {
+	checks := make([]*github.RuleStatusCheck, 0)
+	for _, c := range requiredChecksFor(owner, repo) {
+		checks = append(checks, &github.RuleStatusCheck{Context: c})
+	}
+
+	rs := github.RepositoryRuleset{
+		Name:        name,
+		Target:      ptrTo(github.RulesetTargetBranch),
+		Enforcement: github.RulesetEnforcementActive,
+		Conditions: &github.RepositoryRulesetConditions{
+			RefName: &github.RepositoryRulesetRefConditionParameters{
+				Include: refs,
+				Exclude: []string{},
+			},
+		},
+		Rules: &github.RepositoryRulesetRules{
+			Deletion:       &github.EmptyRuleParameters{},
+			NonFastForward: &github.EmptyRuleParameters{},
+			PullRequest: &github.PullRequestRuleParameters{
+				// Avoid dismissing stale reviews, since delay in kodiak auto approval can fail release process.
+				DismissStaleReviewsOnPush:    !strings.EqualFold(repo, "CHANGELOG"),
+				RequiredApprovingReviewCount: 1,
+			},
+			RequiredStatusChecks: &github.RequiredStatusChecksRuleParameters{
+				StrictRequiredStatusChecksPolicy: true,
+				RequiredStatusChecks:             checks,
+			},
+		},
+	}
+	if !enforceAdmin {
+		rs.BypassActors = []*github.BypassActor{{
+			ActorID:    pointer.Int64P(repositoryRoleAdminID),
+			ActorType:  ptrTo(github.BypassActorTypeRepositoryRole),
+			BypassMode: ptrTo(github.BypassModeAlways),
+		}}
+	}
+	return rs
+}
+
+func upsertRuleset(ctx context.Context, client *github.Client, owner, repo string, existing *github.RepositoryRuleset, desired github.RepositoryRuleset) error {
+	if existing == nil {
+		fmt.Printf("[CREATE] %s/%s ruleset %q\n", owner, repo, desired.Name)
+		if dryrun {
+			return nil
+		}
+		_, _, err := client.Repositories.CreateRuleset(ctx, owner, repo, desired)
+		return err
+	}
+	// The list endpoint omits rules, so fetch the ruleset to avoid a needless write.
+	current, _, err := client.Repositories.GetRuleset(ctx, owner, repo, existing.GetID(), false)
+	if err != nil {
+		return err
+	}
+	if rulesetMatches(current, &desired) {
+		return nil
+	}
+	fmt.Printf("[UPDATE] %s/%s ruleset %q\n", owner, repo, desired.Name)
+	if dryrun {
+		return nil
+	}
+	_, _, err = client.Repositories.UpdateRuleset(ctx, owner, repo, existing.GetID(), desired)
+	return err
+}
+
+// deleteLegacyBranchProtections removes classic branch protection rules on
+// master, release-*, kubernetes-* and ac-* branches (replaced by rulesets).
+func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, repo *github.Repository) error {
+	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
+	// Only list protected branches: usually empty, so a single call.
+	branches, err := listProtectedBranches(ctx, client, owner, name)
 	if err != nil {
 		return err
 	}
 	for _, branch := range branches {
-		if branch.GetName() == "master" ||
-			strings.HasPrefix(branch.GetName(), "release-") ||
-			strings.HasPrefix(branch.GetName(), "kubernetes-") ||
-			strings.HasPrefix(branch.GetName(), "ac-") {
-			if err := ProtectBranch(ctx, client, repo.Owner.GetLogin(), repo.GetName(), branch.GetName(), repo.GetPrivate()); err != nil {
-				log.Println("error", err)
-				return nil // ignore error
+		b := branch.GetName()
+		if b != "master" &&
+			!strings.HasPrefix(b, "release-") &&
+			!strings.HasPrefix(b, "kubernetes-") &&
+			!strings.HasPrefix(b, "ac-") {
+			continue
+		}
+		fmt.Printf("[DELETE] %s/%s branch protection %q\n", owner, name, b)
+		if dryrun {
+			continue
+		}
+		if _, err := client.Repositories.RemoveBranchProtection(ctx, owner, name, b); err != nil {
+			if errors.Is(err, github.ErrBranchNotProtected) {
+				continue
 			}
+			if e, ok := err.(*github.ErrorResponse); ok && e.Response != nil && e.Response.StatusCode == http.StatusNotFound {
+				continue
+			}
+			return err
 		}
 	}
 	return nil
 }
 
-var requiredStatusChecks = map[string][]*github.RequiredStatusCheck{
-	"kubeform/gen-repo-refresher": {{Context: "DCO"}, {Context: "license/cla"}},
-	"kubeguard/guard":             {{Context: "DCO"}, {Context: "Build"}},
+func ptrTo[T any](v T) *T { return &v }
+
+func listProtectedBranches(ctx context.Context, client *github.Client, owner, repo string) ([]*github.Branch, error) {
+	opt := &github.BranchListOptions{
+		Protected:   pointer.BoolP(true),
+		ListOptions: github.ListOptions{PerPage: 100},
+	}
+	var result []*github.Branch
+	for {
+		branches, resp, err := client.Repositories.ListBranches(ctx, owner, repo, opt)
+		if err != nil {
+			if e, ok := err.(*github.ErrorResponse); ok && e.Response.StatusCode == http.StatusNotFound {
+				return result, nil
+			}
+			return nil, err
+		}
+		result = append(result, branches...)
+		if resp.NextPage == 0 {
+			break
+		}
+		opt.Page = resp.NextPage
+	}
+	return result, nil
 }
 
-func ProtectBranch(ctx context.Context, client *github.Client, owner, repo, branch string, private bool) error {
-	fmt.Printf("[UPDATE] %s/%s:%s will be changed to protected\n", owner, repo, branch)
-	if dryrun {
-		// return early
-		return nil
+// rulesetMatches compares only the fields this tool manages.
+func rulesetMatches(cur, want *github.RepositoryRuleset) bool {
+	if cur.Enforcement != want.Enforcement ||
+		cur.Conditions == nil || cur.Conditions.RefName == nil ||
+		!slices.Equal(cur.Conditions.RefName.Include, want.Conditions.RefName.Include) ||
+		len(cur.Conditions.RefName.Exclude) != 0 {
+		return false
 	}
-
-	// set the branch to be protected
-	p := &github.ProtectionRequest{
-		RequiredStatusChecks: &github.RequiredStatusChecks{
-			Strict: true,
-			Checks: &[]*github.RequiredStatusCheck{
-				{Context: "Build"},
-				{Context: "DCO"},
-			},
-		},
-		RequiredPullRequestReviews: &github.PullRequestReviewsEnforcementRequest{
-			DismissStaleReviews: true,
-			DismissalRestrictionsRequest: &github.DismissalRestrictionsRequest{
-				Users: nil,
-				Teams: nil,
-			},
-			RequireCodeOwnerReviews:      false,
-			RequiredApprovingReviewCount: 1,
-		},
-		EnforceAdmins: !slices.Contains([]string{"docs", "website", "govanityurls"}, repo) &&
-			!slices.Contains([]string{
-				"appscode/blog",
-				"appscode/hugo-product-theme",
-				"appscode/static-assets",
-				"appscodelabs/gh-tools",
-				"opnpulse/alerts",
-				"opnpulse/grafana-dashboards",
-			}, fmt.Sprintf("%s/%s", owner, repo)) &&
-			slices.Contains([]string{"master", "main"}, branch),
-		Restrictions: &github.BranchRestrictionsRequest{
-			Users: make([]string, 1),
-			Teams: make([]string, 1),
-			// Apps:  []string{"kodiakhq"},
-		},
+	if len(cur.BypassActors) != len(want.BypassActors) {
+		return false
 	}
-
-	if owner == "appscode-cloud" || owner == "kubedb" || owner == "kubestash" {
-		p.Restrictions.Apps = []string{"kodiak-appscode"}
-	} else {
-		p.Restrictions.Apps = []string{"kodiakhq"}
-	}
-
-	// if !private {
-	// 	checks := append(
-	// 		*p.RequiredStatusChecks.Checks,
-	// 		&github.RequiredStatusCheck{Context: "license/cla"},
-	// 	)
-	// 	p.RequiredStatusChecks.Checks = &checks
-	// }
-
-	if repo == "installer" ||
-		(owner == "stashed" && repo == "catalog") {
-		checks := append(
-			*p.RequiredStatusChecks.Checks,
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.29.14)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.31.14)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.33.7)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.35.0)"},
-		)
-		p.RequiredStatusChecks.Checks = &checks
-	}
-	if repo == "ui-wizards" {
-		checks := append(
-			*p.RequiredStatusChecks.Checks,
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.29.14)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.31.14)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.33.7)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.35.0)"},
-		)
-		p.RequiredStatusChecks.Checks = &checks
-	}
-	if owner == "voyagermesh" {
-		checks := append(
-			*p.RequiredStatusChecks.Checks,
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.29.14)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.31.14)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.33.7)"},
-			&github.RequiredStatusCheck{Context: "Kubernetes (v1.35.0)"},
-		)
-		p.RequiredStatusChecks.Checks = &checks
-	}
-
-	if strings.EqualFold(repo, "CHANGELOG") {
-		// Avoid dismissing stale reviews, since delay in kodiak auto approval can fail release process.
-		p.RequiredPullRequestReviews.DismissStaleReviews = false
-		p.RequiredStatusChecks.Checks = &[]*github.RequiredStatusCheck{
-			{Context: "DCO"},
+	for i, a := range want.BypassActors {
+		c := cur.BypassActors[i]
+		if c.GetActorID() != a.GetActorID() || c.GetActorType() != a.GetActorType() || c.GetBypassMode() != a.GetBypassMode() {
+			return false
 		}
 	}
-	//if branch == "master" {
-	//	p.Restrictions.Apps = []string{"kodiakhq"}
-	//}
-
-	if predefinedChecks, ok := requiredStatusChecks[fmt.Sprintf("%s/%s", owner, repo)]; ok {
-		p.RequiredStatusChecks.Checks = &predefinedChecks
+	cr, wr := cur.Rules, want.Rules
+	if cr == nil || cr.Deletion == nil || cr.NonFastForward == nil || cr.PullRequest == nil || cr.RequiredStatusChecks == nil {
+		return false
 	}
+	if cr.PullRequest.RequiredApprovingReviewCount != wr.PullRequest.RequiredApprovingReviewCount ||
+		cr.PullRequest.DismissStaleReviewsOnPush != wr.PullRequest.DismissStaleReviewsOnPush ||
+		cr.RequiredStatusChecks.StrictRequiredStatusChecksPolicy != wr.RequiredStatusChecks.StrictRequiredStatusChecksPolicy {
+		return false
+	}
+	ctxs := func(in []*github.RuleStatusCheck) []string {
+		out := make([]string, 0, len(in))
+		for _, c := range in {
+			out = append(out, c.Context)
+		}
+		slices.Sort(out)
+		return out
+	}
+	return slices.Equal(ctxs(cr.RequiredStatusChecks.RequiredStatusChecks), ctxs(wr.RequiredStatusChecks.RequiredStatusChecks))
+}
 
-	_, _, err := client.Repositories.UpdateBranchProtection(ctx, owner, repo, branch, p)
-	return err
+var teamRepoCache = map[string]sets.String{}
+
+// teamHasRepo lists a team's repos once (100 per call) instead of a PUT per repo.
+func teamHasRepo(ctx context.Context, client *github.Client, org, team, repo string) (bool, error) {
+	key := org + "/" + team
+	set, ok := teamRepoCache[key]
+	if !ok {
+		set = sets.NewString()
+		opt := &github.ListOptions{PerPage: 100}
+		for {
+			repos, resp, err := client.Teams.ListTeamReposBySlug(ctx, org, team, opt)
+			if err != nil {
+				return false, err
+			}
+			for _, r := range repos {
+				set.Insert(r.GetName())
+			}
+			if resp.NextPage == 0 {
+				break
+			}
+			opt.Page = resp.NextPage
+		}
+		teamRepoCache[key] = set
+	}
+	return set.Has(repo), nil
 }
 
 func TeamMaintainsRepo(ctx context.Context, client *github.Client, org, team, repo string) error {
