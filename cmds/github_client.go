@@ -53,7 +53,12 @@ func newGitHubClient(ctx context.Context) *github.Client {
 	}
 	httpClient.Transport = &rateLimitTransport{base: baseTransport}
 
-	client, err := github.NewClient(github.WithHTTPClient(httpClient))
+	client, err := github.NewClient(
+		github.WithHTTPClient(httpClient),
+		// Let rateLimitTransport wait for the rate limit reset and retry, instead of
+		// go-github failing fast with "not making remote request".
+		github.WithDisableRateLimitCheck(),
+	)
 	if err != nil {
 		log.Fatalln(err)
 	}
