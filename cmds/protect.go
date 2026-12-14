@@ -335,6 +335,10 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 
 	existing, err := listRepoRulesets(ctx, client, owner, name)
 	if err != nil {
+		if isFeatureUnavailable(err) {
+			log.Printf("Skipping %s/%s (%v)", owner, name, err)
+			return nil
+		}
 		return err
 	}
 	byName := make(map[string]*github.RepositoryRuleset, len(existing))
@@ -491,6 +495,16 @@ func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, r
 		}
 	}
 	return nil
+}
+
+// isFeatureUnavailable reports whether GitHub refused because the repo's plan
+// doesn't include rulesets (e.g. "Upgrade to GitHub Pro or make this repository public").
+func isFeatureUnavailable(err error) bool {
+	var e *github.ErrorResponse
+	if !errors.As(err, &e) || e.Response == nil || e.Response.StatusCode != http.StatusForbidden {
+		return false
+	}
+	return strings.Contains(e.Message, "Upgrade to GitHub")
 }
 
 func ptrTo[T any](v T) *T { return &v }
