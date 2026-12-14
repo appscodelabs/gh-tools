@@ -316,7 +316,7 @@ func ListBranches(ctx context.Context, client *github.Client, repo *github.Repos
 }
 
 const (
-	masterRulesetName  = "master"
+	defaultRulesetName = "default"
 	releaseRulesetName = "protected-branches" // release-*, kubernetes-*, ac-*
 
 	// repositoryRoleAdminID is the id of the built-in "admin" repository role.
@@ -328,7 +328,7 @@ var requiredStatusChecks = map[string][]string{
 	"kubeguard/guard":             {"DCO", "Build"},
 }
 
-// ProtectRepo ensures one ruleset for master and one for release-*, kubernetes-*
+// ProtectRepo ensures one ruleset for the default branch and one for release-*, kubernetes-*
 // and ac-* branches, then removes the legacy branch protection rules for those branches.
 func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
@@ -346,12 +346,27 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 		byName[rs.Name] = rs
 	}
 
+	// remove rulesets created under previous names
+	for _, old := range []string{"master", "release-branches"} {
+		rs, ok := byName[old]
+		if !ok {
+			continue
+		}
+		fmt.Printf("[DELETE] %s/%s ruleset %q\n", owner, name, old)
+		if dryrun {
+			continue
+		}
+		if _, err := client.Repositories.DeleteRuleset(ctx, owner, name, rs.GetID()); err != nil {
+			return err
+		}
+	}
+
 	for _, rs := range []struct {
 		name         string
 		refs         []string
 		enforceAdmin bool
 	}{
-		{masterRulesetName, []string{"refs/heads/master"}, enforceAdminsOnMaster(owner, name)},
+		{defaultRulesetName, []string{"~DEFAULT_BRANCH"}, enforceAdminsOnDefault(owner, name)},
 		{releaseRulesetName, []string{"refs/heads/release-*", "refs/heads/kubernetes-*", "refs/heads/ac-*"}, false},
 	} {
 		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin)); err != nil {
@@ -362,7 +377,7 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 	return deleteLegacyBranchProtections(ctx, client, repo)
 }
 
-func enforceAdminsOnMaster(owner, repo string) bool {
+func enforceAdminsOnDefault(owner, repo string) bool {
 	return !slices.Contains([]string{"docs", "website", "govanityurls"}, repo) &&
 		!slices.Contains([]string{
 			"appscode/blog",
@@ -464,7 +479,7 @@ func upsertRuleset(ctx context.Context, client *github.Client, owner, repo strin
 }
 
 // deleteLegacyBranchProtections removes classic branch protection rules on
-// master, release-*, kubernetes-* and ac-* branches (replaced by rulesets).
+// master, the default branch, release-*, kubernetes-* and ac-* branches (replaced by rulesets).
 func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
 	// Only list protected branches: usually empty, so a single call.
@@ -474,7 +489,7 @@ func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, r
 	}
 	for _, branch := range branches {
 		b := branch.GetName()
-		if b != "master" &&
+		if b != "master" && b != repo.GetDefaultBranch() &&
 			!strings.HasPrefix(b, "release-") &&
 			!strings.HasPrefix(b, "kubernetes-") &&
 			!strings.HasPrefix(b, "ac-") {
