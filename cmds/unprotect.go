@@ -24,9 +24,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/spf13/cobra"
 	"gomodules.xyz/flags"
+	"gomodules.xyz/pointer"
 	"gomodules.xyz/sets"
 )
 
@@ -294,7 +295,7 @@ func runUnprotectOrg(org string, includeForks bool, skipList []string, rules []s
 
 func listRepoRulesets(ctx context.Context, client *github.Client, owner, repo string) ([]*github.RepositoryRuleset, error) {
 	opt := &github.RepositoryListRulesetsOptions{
-		IncludesParents: github.Ptr(false),
+		IncludesParents: pointer.BoolP(false),
 		ListOptions:     github.ListOptions{PerPage: 100},
 	}
 

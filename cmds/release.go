@@ -24,7 +24,7 @@ import (
 
 	"github.com/appscodelabs/gh-tools/internal/git"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/spf13/cobra"
 	"gomodules.xyz/flags"
 )
@@ -76,16 +76,14 @@ func runRelease(owner, repo string, draft, prerelease bool) {
 	}
 	releaseNote := string(buff)
 
-	release := &github.RepositoryRelease{
-		TagName:    &tag,
+	// create release
+	release, _, err := client.Repositories.CreateRelease(ctx, owner, repo, github.CreateReleaseRequest{
+		TagName:    tag,
 		Name:       &tag,
 		Body:       &releaseNote,
 		Draft:      &draft,
 		Prerelease: &prerelease,
-	}
-
-	// create release
-	release, _, err = client.Repositories.CreateRelease(ctx, owner, repo, release)
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -113,7 +111,7 @@ func runRelease(owner, repo string, draft, prerelease bool) {
 				ctx,
 				owner,
 				repo,
-				*release.ID,
+				release.GetID(),
 				&github.UploadOptions{
 					Name: info.Name(),
 				},

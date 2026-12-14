@@ -27,9 +27,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/spf13/cobra"
 	"gomodules.xyz/flags"
+	"gomodules.xyz/pointer"
 	"gomodules.xyz/sets"
 )
 
@@ -434,8 +435,8 @@ func ProtectBranch(ctx context.Context, client *github.Client, owner, repo, bran
 }
 
 func TeamMaintainsRepo(ctx context.Context, client *github.Client, org, team, repo string) error {
-	_, err := client.Teams.AddTeamRepoBySlug(ctx, org, team, org, repo, &github.TeamAddTeamRepoOptions{
-		Permission: "admin",
+	_, err := client.Teams.AddTeamRepoBySlug(ctx, org, team, org, repo, github.AddTeamRepoRequest{
+		Permission: pointer.StringP("admin"),
 	})
 	if err != nil {
 		if e, ok := err.(*github.ErrorResponse); ok && e.Response.StatusCode == http.StatusNotFound {
@@ -460,7 +461,7 @@ func CreateTeamIfMissing(ctx context.Context, client *github.Client, org, team s
 	}
 
 	privacy := "closed"
-	t, _, err = client.Teams.CreateTeam(ctx, org, github.NewTeam{
+	t, _, err = client.Teams.CreateTeam(ctx, org, github.CreateTeamRequest{
 		Name: team,
 		Maintainers: []string{
 			"tamalsaha",

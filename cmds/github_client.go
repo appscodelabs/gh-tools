@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-github/v84/github"
+	"github.com/google/go-github/v93/github"
 	"golang.org/x/oauth2"
 )
 
@@ -53,7 +53,11 @@ func newGitHubClient(ctx context.Context) *github.Client {
 	}
 	httpClient.Transport = &rateLimitTransport{base: baseTransport}
 
-	return github.NewClient(httpClient)
+	client, err := github.NewClient(github.WithHTTPClient(httpClient))
+	if err != nil {
+		log.Fatalln(err)
+	}
+	return client
 }
 
 type rateLimitTransport struct {
