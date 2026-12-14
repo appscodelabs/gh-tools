@@ -91,7 +91,18 @@ func (t *rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 		resp, err := t.base.RoundTrip(currReq)
 		if err != nil {
-			return nil, err
+			// Retry transient transport errors (e.g. HTTP/2 stream CANCEL, connection
+			// reset, EOF), but only for idempotent requests: a non-idempotent request
+			// may already have been applied by the server.
+			if req.Context().Err() != nil || !canRetryBody || !isIdempotent(req.Method) || attempt >= maxRateLimitRetryAttempts {
+				return nil, err
+			}
+			delay := serverErrorBackoff(attempt)
+			log.Printf("GitHub API transport error (%v); waiting %s before retry", err, delay.Round(time.Second))
+			if werr := sleepCtx(req.Context(), delay); werr != nil {
+				return nil, werr
+			}
+			continue
 		}
 		if resp == nil {
 			return resp, nil
@@ -115,15 +126,28 @@ func (t *rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 
-		timer := time.NewTimer(delay)
-		select {
-		case <-req.Context().Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return nil, req.Context().Err()
-		case <-timer.C:
+		if err := sleepCtx(req.Context(), delay); err != nil {
+			return nil, err
 		}
+	}
+}
+
+func isIdempotent(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
