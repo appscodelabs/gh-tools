@@ -380,6 +380,11 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 		return err
 	}
 
+	teamIDs, err := reviewerTeamIDs(ctx, client, owner, name)
+	if err != nil {
+		return err
+	}
+
 	for _, rs := range []struct {
 		name         string
 		refs         []string
@@ -388,7 +393,7 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 		{defaultRulesetName, []string{"~DEFAULT_BRANCH"}, enforceAdminsOnDefault(owner, name)},
 		{releaseRulesetName, []string{"refs/heads/release-*", "refs/heads/kubernetes-*", "refs/heads/ac-*"}, false},
 	} {
-		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin, kodiakID)); err != nil {
+		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin, kodiakID, teamIDs)); err != nil {
 			return err
 		}
 	}
@@ -432,7 +437,7 @@ func requiredChecksFor(owner, repo string) []string {
 	return checks
 }
 
-func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool, kodiakID int64) github.RepositoryRuleset {
+func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool, kodiakID int64, teamIDs []int64) github.RepositoryRuleset {
 	checks := make([]*github.RuleStatusCheck, 0)
 	for _, c := range requiredChecksFor(owner, repo) {
 		checks = append(checks, &github.RuleStatusCheck{Context: c})
@@ -476,6 +481,14 @@ func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool, ko
 		ActorType:  ptrTo(github.BypassActorTypeIntegration),
 		BypassMode: ptrTo(github.BypassModePullRequest),
 	})
+	// Reviewer teams may merge pull requests without the required approval.
+	for _, id := range teamIDs {
+		rs.BypassActors = append(rs.BypassActors, &github.BypassActor{
+			ActorID:    pointer.Int64P(id),
+			ActorType:  ptrTo(github.BypassActorTypeTeam),
+			BypassMode: ptrTo(github.BypassModePullRequest),
+		})
+	}
 	return rs
 }
 
@@ -624,6 +637,45 @@ func isFeatureUnavailable(err error) bool {
 		return false
 	}
 	return strings.Contains(e.Message, "Upgrade to GitHub")
+}
+
+var reviewerTeamCache = map[string]int64{} // org/slug -> id (0 = missing)
+
+// reviewerTeamIDs returns the ids of the reviewer teams that have access to the
+// repo. Bypass actors that are teams must have access, or GitHub rejects the ruleset.
+func reviewerTeamIDs(ctx context.Context, client *github.Client, owner, repo string) ([]int64, error) {
+	slugs := []string{teamReviewers}
+	if owner == "appscode" {
+		slugs = []string{teamBEReviewers, teamFEReviewers}
+	}
+
+	var ids []int64
+	for _, slug := range slugs {
+		key := owner + "/" + slug
+		id, ok := reviewerTeamCache[key]
+		if !ok {
+			t, _, err := client.Teams.GetTeamBySlug(ctx, owner, slug)
+			if err != nil {
+				var e *github.ErrorResponse
+				if !errors.As(err, &e) || e.Response == nil || e.Response.StatusCode != http.StatusNotFound {
+					return nil, err
+				}
+			} else {
+				id = t.GetID()
+			}
+			reviewerTeamCache[key] = id
+		}
+		if id == 0 {
+			continue
+		}
+		// protect adds repos to the team (except in the appscode org, where it is
+		// done by hand), so only check membership there.
+		if owner == "appscode" && !teamHasRepo(ctx, client, owner, slug, repo) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
 
 var kodiakAppIDs = map[string]int64{}
