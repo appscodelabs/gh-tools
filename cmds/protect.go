@@ -375,6 +375,11 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 		}
 	}
 
+	kodiakID, err := kodiakAppID(ctx, client, owner)
+	if err != nil {
+		return err
+	}
+
 	for _, rs := range []struct {
 		name         string
 		refs         []string
@@ -383,7 +388,7 @@ func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Reposi
 		{defaultRulesetName, []string{"~DEFAULT_BRANCH"}, enforceAdminsOnDefault(owner, name)},
 		{releaseRulesetName, []string{"refs/heads/release-*", "refs/heads/kubernetes-*", "refs/heads/ac-*"}, false},
 	} {
-		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin)); err != nil {
+		if err := upsertRuleset(ctx, client, owner, name, byName[rs.name], buildRuleset(owner, name, rs.name, rs.refs, rs.enforceAdmin, kodiakID)); err != nil {
 			return err
 		}
 	}
@@ -427,7 +432,7 @@ func requiredChecksFor(owner, repo string) []string {
 	return checks
 }
 
-func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool) github.RepositoryRuleset {
+func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool, kodiakID int64) github.RepositoryRuleset {
 	checks := make([]*github.RuleStatusCheck, 0)
 	for _, c := range requiredChecksFor(owner, repo) {
 		checks = append(checks, &github.RuleStatusCheck{Context: c})
@@ -458,12 +463,19 @@ func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool) gi
 		},
 	}
 	if !enforceAdmin {
-		rs.BypassActors = []*github.BypassActor{{
+		rs.BypassActors = append(rs.BypassActors, &github.BypassActor{
 			ActorID:    pointer.Int64P(repositoryRoleAdminID),
 			ActorType:  ptrTo(github.BypassActorTypeRepositoryRole),
 			BypassMode: ptrTo(github.BypassModeAlways),
-		}}
+		})
 	}
+	// Equivalent of the old push allowance for the Kodiak app: it may merge pull
+	// requests without satisfying the pull request / status check rules itself.
+	rs.BypassActors = append(rs.BypassActors, &github.BypassActor{
+		ActorID:    pointer.Int64P(kodiakID),
+		ActorType:  ptrTo(github.BypassActorTypeIntegration),
+		BypassMode: ptrTo(github.BypassModePullRequest),
+	})
 	return rs
 }
 
@@ -614,6 +626,26 @@ func isFeatureUnavailable(err error) bool {
 	return strings.Contains(e.Message, "Upgrade to GitHub")
 }
 
+var kodiakAppIDs = map[string]int64{}
+
+// kodiakAppID returns the id of the Kodiak app used by the owner's org (the app
+// that was previously allowed to push to protected branches).
+func kodiakAppID(ctx context.Context, client *github.Client, owner string) (int64, error) {
+	slug := "kodiakhq"
+	if owner == "appscode-cloud" || owner == "kubedb" || owner == "kubestash" {
+		slug = "kodiak-appscode"
+	}
+	if id, ok := kodiakAppIDs[slug]; ok {
+		return id, nil
+	}
+	app, _, err := client.Apps.Get(ctx, slug)
+	if err != nil {
+		return 0, fmt.Errorf("failed to look up app %q: %w", slug, err)
+	}
+	kodiakAppIDs[slug] = app.GetID()
+	return app.GetID(), nil
+}
+
 func ptrTo[T any](v T) *T { return &v }
 
 // rulesetMatches compares only the fields this tool manages.
@@ -624,14 +656,24 @@ func rulesetMatches(cur, want *github.RepositoryRuleset) bool {
 		len(cur.Conditions.RefName.Exclude) != 0 {
 		return false
 	}
-	if len(cur.BypassActors) != len(want.BypassActors) {
-		return false
-	}
-	for i, a := range want.BypassActors {
-		c := cur.BypassActors[i]
-		if c.GetActorID() != a.GetActorID() || c.GetActorType() != a.GetActorType() || c.GetBypassMode() != a.GetBypassMode() {
-			return false
+	actors := func(in []*github.BypassActor) []string {
+		out := make([]string, 0, len(in))
+		for _, a := range in {
+			var typ github.BypassActorType
+			if a.ActorType != nil {
+				typ = *a.ActorType
+			}
+			var mode github.BypassMode
+			if a.BypassMode != nil {
+				mode = *a.BypassMode
+			}
+			out = append(out, fmt.Sprintf("%s/%d/%s", typ, a.GetActorID(), mode))
 		}
+		slices.Sort(out)
+		return out
+	}
+	if !slices.Equal(actors(cur.BypassActors), actors(want.BypassActors)) {
+		return false
 	}
 	cr, wr := cur.Rules, want.Rules
 	if cr == nil || cr.Deletion == nil || cr.NonFastForward == nil || cr.PullRequest == nil || cr.RequiredStatusChecks == nil {
