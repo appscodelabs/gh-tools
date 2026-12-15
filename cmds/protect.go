@@ -18,6 +18,7 @@ package cmds
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -150,6 +151,13 @@ func runProtect() {
 		rand.Shuffle(len(repos), func(i, j int) { repos[i], repos[j] = repos[j], repos[i] })
 		skipRepos := sets.NewString(skipList...)
 		log.Printf("Found %d repositories", len(repos))
+		var failed []string
+		defer func() {
+			// a failure in one repo must not stop the others; report at the end
+			if len(failed) > 0 {
+				log.Fatalf("failed to protect %d repo(s):\n  %s", len(failed), strings.Join(failed, "\n  "))
+			}
+		}()
 		for _, repo := range repos {
 			if repo.GetOwner().GetType() == OwnerTypeUser {
 				continue // don't protect personal repos
@@ -172,7 +180,9 @@ func runProtect() {
 					if !teamHasRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName()) {
 						err = TeamMaintainsRepo(ctx, client, repo.GetOwner().GetLogin(), teamReviewers, repo.GetName())
 						if err != nil {
-							log.Fatalln(err)
+							log.Printf("ERROR %s: %v", repo.GetFullName(), err)
+							failed = append(failed, repo.GetFullName()+": "+err.Error())
+							continue
 						}
 					}
 				}
@@ -182,7 +192,9 @@ func runProtect() {
 
 				err = ProtectRepo(ctx, client, repo)
 				if err != nil {
-					log.Fatalln(err)
+					log.Printf("ERROR %s: %v", repo.GetFullName(), err)
+					failed = append(failed, repo.GetFullName()+": "+err.Error())
+					continue
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -480,38 +492,116 @@ func upsertRuleset(ctx context.Context, client *github.Client, owner, repo strin
 	return err
 }
 
-// deleteLegacyBranchProtections removes classic branch protection rules on
-// master, the default branch, release-*, kubernetes-* and ac-* branches (replaced by rulesets).
+// deleteLegacyBranchProtections removes classic branch protection rules whose
+// pattern is master, the default branch, release-*, kubernetes-* or ac-*
+// (replaced by rulesets). Rules are read and deleted via GraphQL: that is one
+// call per 100 rules (no slow per-branch scan, which times out on repos with
+// many branches), it finds wildcard/orphaned rules that match no branch, and
+// deletions can be batched in a single request.
 func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
-	// Only list protected branches: usually empty, so a single call.
-	branches, err := listProtectedBranches(ctx, client, owner, name)
-	if err != nil {
-		return err
-	}
-	for _, branch := range branches {
-		b := branch.GetName()
-		if b != "master" && b != repo.GetDefaultBranch() &&
-			!strings.HasPrefix(b, "release-") &&
-			!strings.HasPrefix(b, "kubernetes-") &&
-			!strings.HasPrefix(b, "ac-") {
-			continue
+
+	type rule struct{ ID, Pattern string }
+	var rules []rule
+	var cursor *string
+	for {
+		var out struct {
+			Repository struct {
+				BranchProtectionRules struct {
+					PageInfo struct {
+						HasNextPage bool
+						EndCursor   string
+					}
+					Nodes []rule
+				}
+			}
 		}
-		fmt.Printf("[DELETE] %s/%s branch protection %q\n", owner, name, b)
+		const q = `query($owner:String!,$name:String!,$cursor:String){
+  repository(owner:$owner,name:$name){
+    branchProtectionRules(first:100,after:$cursor){
+      pageInfo{hasNextPage endCursor}
+      nodes{id pattern}
+    }
+  }
+}`
+		gqlErrs, err := graphQL(ctx, client, q, map[string]any{"owner": owner, "name": name, "cursor": cursor}, &out)
+		if err != nil {
+			return err
+		}
+		if len(gqlErrs) > 0 {
+			log.Printf("Skipping branch protection cleanup for %s/%s (%s)", owner, name, gqlErrs[0].Message)
+			return nil
+		}
+		p := out.Repository.BranchProtectionRules
+		for _, r := range p.Nodes {
+			if r.Pattern == "master" || r.Pattern == repo.GetDefaultBranch() ||
+				strings.HasPrefix(r.Pattern, "release-") ||
+				strings.HasPrefix(r.Pattern, "kubernetes-") ||
+				strings.HasPrefix(r.Pattern, "ac-") {
+				rules = append(rules, r)
+			}
+		}
+		if !p.PageInfo.HasNextPage {
+			break
+		}
+		cursor = &p.PageInfo.EndCursor
+	}
+
+	// delete in batches: one aliased mutation per 20 rules
+	const batchSize = 20
+	for start := 0; start < len(rules); start += batchSize {
+		batch := rules[start:min(start+batchSize, len(rules))]
+		var sb strings.Builder
+		sb.WriteString("mutation{")
+		for i, r := range batch {
+			fmt.Printf("[DELETE] %s/%s branch protection %q\n", owner, name, r.Pattern)
+			fmt.Fprintf(&sb, "d%d: deleteBranchProtectionRule(input:{branchProtectionRuleId:%q}){clientMutationId} ", i, r.ID)
+		}
+		sb.WriteString("}")
 		if dryrun {
 			continue
 		}
-		if _, err := client.Repositories.RemoveBranchProtection(ctx, owner, name, b); err != nil {
-			if errors.Is(err, github.ErrBranchNotProtected) {
-				continue
-			}
-			if e, ok := err.(*github.ErrorResponse); ok && e.Response != nil && e.Response.StatusCode == http.StatusNotFound {
-				continue
-			}
+		gqlErrs, err := graphQL(ctx, client, sb.String(), nil, nil)
+		if err != nil {
 			return err
+		}
+		for _, e := range gqlErrs {
+			if e.Type == "NOT_FOUND" {
+				continue // already deleted
+			}
+			// e.g. FORBIDDEN "Branch protection is disabled on this repository"
+			log.Printf("Unable to delete branch protection in %s/%s (%s: %s)", owner, name, e.Type, e.Message)
+			return nil
 		}
 	}
 	return nil
+}
+
+type gqlError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+// graphQL runs a GraphQL query via the REST client (so it shares auth and the
+// retrying transport). GraphQL-level errors are returned, not raised as err.
+func graphQL(ctx context.Context, client *github.Client, query string, vars map[string]any, data any) ([]gqlError, error) {
+	req, err := client.NewRequest(ctx, http.MethodPost, "graphql", map[string]any{"query": query, "variables": vars})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []gqlError      `json:"errors"`
+	}
+	if _, err := client.Do(req, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Errors) == 0 && data != nil && len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, data); err != nil {
+			return nil, err
+		}
+	}
+	return resp.Errors, nil
 }
 
 // isFeatureUnavailable reports whether GitHub refused because the repo's plan
@@ -525,29 +615,6 @@ func isFeatureUnavailable(err error) bool {
 }
 
 func ptrTo[T any](v T) *T { return &v }
-
-func listProtectedBranches(ctx context.Context, client *github.Client, owner, repo string) ([]*github.Branch, error) {
-	opt := &github.BranchListOptions{
-		Protected:   pointer.BoolP(true),
-		ListOptions: github.ListOptions{PerPage: 100},
-	}
-	var result []*github.Branch
-	for {
-		branches, resp, err := client.Repositories.ListBranches(ctx, owner, repo, opt)
-		if err != nil {
-			if e, ok := err.(*github.ErrorResponse); ok && e.Response.StatusCode == http.StatusNotFound {
-				return result, nil
-			}
-			return nil, err
-		}
-		result = append(result, branches...)
-		if resp.NextPage == 0 {
-			break
-		}
-		opt.Page = resp.NextPage
-	}
-	return result, nil
-}
 
 // rulesetMatches compares only the fields this tool manages.
 func rulesetMatches(cur, want *github.RepositoryRuleset) bool {
