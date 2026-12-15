@@ -33,10 +33,11 @@ import (
 )
 
 const (
-	defaultSecondaryRetryDelay = time.Minute
-	defaultServerErrorDelay    = 5 * time.Second
-	maxSecondaryRetryDelay     = 15 * time.Minute
-	maxRateLimitRetryAttempts  = 8
+	defaultSecondaryRetryDelay  = time.Minute
+	defaultServerErrorDelay     = 5 * time.Second
+	maxSecondaryRetryDelay      = 15 * time.Minute
+	maxRateLimitRetryAttempts   = 8
+	maxServerErrorRetryAttempts = 4 // 5s, 10s, 20s, 40s
 )
 
 func newGitHubClient(ctx context.Context) *github.Client {
@@ -136,7 +137,7 @@ func (t *rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error
 			}
 			return resp, nil
 		}
-		if attempt >= maxRateLimitRetryAttempts {
+		if attempt >= maxRateLimitRetryAttempts || (kind == kindServerError && attempt >= maxServerErrorRetryAttempts) {
 			log.Printf("GitHub API still failing after %d retries (status=%d); giving up", attempt, resp.StatusCode)
 			return resp, nil
 		}
