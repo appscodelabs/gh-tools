@@ -343,7 +343,7 @@ var requiredStatusChecks = map[string][]string{
 }
 
 // ProtectRepo ensures one ruleset for the default branch and one for release-*, kubernetes-*
-// and ac-* branches, then removes the legacy branch protection rules for those branches.
+// and ac-* branches, then removes all legacy branch protection rules.
 func ProtectRepo(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
 
@@ -444,8 +444,9 @@ func buildRuleset(owner, repo, name string, refs []string, enforceAdmin bool) gi
 			},
 		},
 		Rules: &github.RepositoryRulesetRules{
-			Deletion:       &github.EmptyRuleParameters{},
-			NonFastForward: &github.EmptyRuleParameters{},
+			Deletion:           &github.EmptyRuleParameters{},
+			NonFastForward:     &github.EmptyRuleParameters{},
+			RequiredSignatures: &github.EmptyRuleParameters{},
 			PullRequest: &github.PullRequestRuleParameters{
 				// Avoid dismissing stale reviews, since delay in kodiak auto approval can fail release process.
 				DismissStaleReviewsOnPush:    !strings.EqualFold(repo, "CHANGELOG"),
@@ -492,12 +493,11 @@ func upsertRuleset(ctx context.Context, client *github.Client, owner, repo strin
 	return err
 }
 
-// deleteLegacyBranchProtections removes classic branch protection rules whose
-// pattern is master, the default branch, release-*, kubernetes-* or ac-*
-// (replaced by rulesets). Rules are read and deleted via GraphQL: that is one
-// call per 100 rules (no slow per-branch scan, which times out on repos with
-// many branches), it finds wildcard/orphaned rules that match no branch, and
-// deletions can be batched in a single request.
+// deleteLegacyBranchProtections removes all classic branch protection rules,
+// whatever their pattern (rulesets replace them). Rules are read and deleted via
+// GraphQL: that is one call per 100 rules (no slow per-branch scan, which times
+// out on repos with many branches), it finds wildcard/orphaned rules that match
+// no branch, and deletions can be batched in a single request.
 func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, repo *github.Repository) error {
 	owner, name := repo.GetOwner().GetLogin(), repo.GetName()
 
@@ -533,14 +533,7 @@ func deleteLegacyBranchProtections(ctx context.Context, client *github.Client, r
 			return nil
 		}
 		p := out.Repository.BranchProtectionRules
-		for _, r := range p.Nodes {
-			if r.Pattern == "master" || r.Pattern == repo.GetDefaultBranch() ||
-				strings.HasPrefix(r.Pattern, "release-") ||
-				strings.HasPrefix(r.Pattern, "kubernetes-") ||
-				strings.HasPrefix(r.Pattern, "ac-") {
-				rules = append(rules, r)
-			}
-		}
+		rules = append(rules, p.Nodes...)
 		if !p.PageInfo.HasNextPage {
 			break
 		}
@@ -634,7 +627,7 @@ func rulesetMatches(cur, want *github.RepositoryRuleset) bool {
 		}
 	}
 	cr, wr := cur.Rules, want.Rules
-	if cr == nil || cr.Deletion == nil || cr.NonFastForward == nil || cr.PullRequest == nil || cr.RequiredStatusChecks == nil {
+	if cr == nil || cr.Deletion == nil || cr.NonFastForward == nil || cr.RequiredSignatures == nil || cr.PullRequest == nil || cr.RequiredStatusChecks == nil {
 		return false
 	}
 	if cr.PullRequest.RequiredApprovingReviewCount != wr.PullRequest.RequiredApprovingReviewCount ||
