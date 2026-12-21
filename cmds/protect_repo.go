@@ -69,6 +69,14 @@ func runProtectRepo(owner, repo string) {
 		return
 	}
 
+	// The reviewers team needs access to the repo to be a ruleset bypass actor.
+	// For appscode org, repos are added to team manually.
+	if owner != "appscode" {
+		if err := TeamMaintainsRepo(ctx, client, owner, teamReviewers, r.GetName()); err != nil {
+			log.Fatalln(err)
+		}
+	}
+
 	err = ProtectRepo(ctx, client, r)
 	if err != nil {
 		log.Fatalln(err)
