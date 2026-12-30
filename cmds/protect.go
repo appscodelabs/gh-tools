@@ -50,6 +50,10 @@ var (
 	shards     = -1
 	fork       bool
 	skipList   []string
+
+	// k8sVersions are the Kubernetes versions whose "Kubernetes (<version>)" CI
+	// jobs are required checks on repos that run e2e tests (installer, ui-wizards, ...).
+	k8sVersions = []string{"v1.31.14", "v1.33.12", "v1.35.8", "v1.37.0"}
 )
 
 func NewCmdProtect() *cobra.Command {
@@ -69,6 +73,7 @@ func NewCmdProtect() *cobra.Command {
 	cmd.Flags().IntVar(&shardIndex, "shard-index", shardIndex, "Shard Index to be processed")
 	cmd.Flags().BoolVar(&fork, "fork", fork, "If true, return forked repos")
 	cmd.Flags().StringSliceVar(&skipList, "skip", skipList, "Skip owner/repository")
+	cmd.Flags().StringSliceVar(&k8sVersions, "k8s-versions", k8sVersions, "Kubernetes versions whose \"Kubernetes (<version>)\" check is required on repos that run e2e tests")
 	return cmd
 }
 
@@ -421,13 +426,9 @@ func requiredChecksFor(owner, repo string) []string {
 		(owner == "stashed" && repo == "catalog") ||
 		repo == "ui-wizards" ||
 		owner == "voyagermesh" {
-		checks = append(
-			checks,
-			"Kubernetes (v1.29.14)",
-			"Kubernetes (v1.31.14)",
-			"Kubernetes (v1.33.7)",
-			"Kubernetes (v1.35.0)",
-		)
+		for _, v := range k8sVersions {
+			checks = append(checks, fmt.Sprintf("Kubernetes (%s)", v))
+		}
 	}
 	return checks
 }
